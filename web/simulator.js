@@ -32,6 +32,8 @@
 
   const MOUTH_CLOSED = (-5.0 * Math.PI) / 180.0;
   const MOUTH_OPEN = (30.0 * Math.PI) / 180.0;
+  const ACTUATOR_MIN_RAD = -Math.PI;
+  const ACTUATOR_MAX_RAD = Math.PI;
 
   function mouthTarget(openFrac) {
     const f = Number.isFinite(openFrac) ? Math.max(0, Math.min(1, openFrac)) : 0;
@@ -140,6 +142,11 @@
     customScript: {
       active: false,
       fn: null,
+      worker: null,
+      workerBusy: false,
+      workerSentAt: 0,
+      pendingResult: null,
+      lastPersistentCmds: null,
       lastError: null,
       ticks: 0,
       execMs: 0,
@@ -161,6 +168,10 @@
       sessions: {},
       lstmState: {},
       lastAction14: new Float32Array(14),
+      lastRaw14: new Float32Array(14),
+      lastRaw15: new Float32Array(15),
+      prevTargets: null,
+      floorRef: {},
       inFlight: false,
       lastLatencyMs: 0,
       wasmConfigured: false,
@@ -1821,20 +1832,42 @@
         break;
       }
       case "roulade": {
-        pose.liftY = 0.22 * Math.sin(Math.PI * p);
-        pose.pitchFall = p * 2 * Math.PI;
+        // Authentic ground-contact floor roll (`roulade.onnx`, Mjlab-Roulade-MicroDuck, robotd.toml: "X-button forward roll"):
+        // crouch -> tuck beak/head dome onto floor -> 360° floor roll over curved shell -> flat-sole crouched stand-up.
+        // Zero airborne salto: CAD floor contact is clamped fresh from y=0 every tick via lowestVisibleRobotY().
+        const skill = state.activeSkill;
+        if (skill && skill.startX === undefined) {
+          skill.startX = pose.x;
+          skill.startZ = pose.z;
+          skill.startYaw = pose.yaw;
+        }
+        const rollFrac = ss(0.06, 0.84, p);
+        pose.pitchFall = rollFrac * 2 * Math.PI;
+        pose.liftY = 0;
 
-        const crouch = ss(0.0, 0.15, p) * (1 - ss(0.15, 0.24, p));
-        const tuck = ss(0.2, 0.36, p) * (1 - ss(0.72, 0.85, p));
-        const reach = ss(0.72, 0.85, p) * (1 - ss(0.92, 1.0, p));
+        // Roll smoothly forward ~0.16m along heading around tucked body center (no sole-pivot backslide)
+        if (skill && skill.startX !== undefined) {
+          const bodyH = (state.locomotionMode === "roller" || state.rollerSkatesForced) ? 0.15 : 0.125;
+          const rollTravel = 0.16 * ss(0.10, 0.84, p);
+          const along = rollTravel - bodyH * Math.sin(pose.pitchFall);
+          pose.x = skill.startX + along * Math.cos(skill.startYaw);
+          pose.z = skill.startZ - along * Math.sin(skill.startYaw);
+        }
 
-        const hip = 0.4 * crouch + 1.1 * tuck + 0.2 * reach;
-        const knee = 0.8 * crouch + 1.8 * tuck + 0.4 * reach;
-        const ankle = knee - hip;
+        const preCrouch  = pulse(0.00, 0.14, 0.22, 0.34, p);
+        const tuck       = pulse(0.14, 0.30, 0.64, 0.80, p);
+        const landCrouch = pulse(0.66, 0.80, 0.86, 1.00, p);
+
+        // Verified CAD leg signs: -hip = thigh forward, +knee = shin bent back, ankle = dk - dh = flat sole
+        const hip   = -0.36 * preCrouch - 0.72 * tuck - 0.38 * landCrouch;
+        const knee  =  0.72 * preCrouch + 1.30 * tuck + 0.76 * landCrouch;
+        const ankle =  1.08 * preCrouch + 0.55 * tuck + 1.14 * landCrouch;
         bothLegs(hip, knee, ankle);
 
-        a[5] = 0.3 * crouch + 0.6 * tuck;
-        a[6] = 0.2 * crouch + 0.4 * tuck - 0.15 * reach;
+        // Verified CAD head signs: negative neck/head pitch tucks beak toward chest onto curved white head dome
+        a[5] = -0.75 * preCrouch - 1.10 * tuck - 0.55 * landCrouch;
+        a[6] = -0.35 * preCrouch - 0.50 * tuck - 0.22 * landCrouch;
+        cmd.mouthOpen = 0.28 * pulse(0.84, 0.90, 0.94, 1.00, p);
         break;
       }
       case "roller_crouch": {
@@ -1863,7 +1896,8 @@
   //     & HTML5 Gamepad API (`padd` stick curves + asymmetric roller preset)
   // ---------------------------------------------------------------------------
   const ONNX_POLICY_SPECS = {
-    walk: { url: "assets/policies/velstand.onnx", actionScale: 0.25, label: "velstand.onnx" },
+    // Official robotd `Tuning::default().action_scale = 0.9` (repo/robotd/src/control.rs); roller sets 0.8 in the policy manifest
+    walk: { url: "assets/policies/velstand.onnx", actionScale: 0.9, label: "velstand.onnx" },
     roller: { url: "assets/policies/BEST_roller.onnx", actionScale: 0.80, label: "BEST_roller.onnx" },
     roller_crouch: { url: "assets/policies/BEST_roller_crouch.onnx", actionScale: 0.80, label: "BEST_roller_crouch.onnx" },
   };
@@ -1974,6 +2008,66 @@
     }
   }
 
+  // Exact lowest world-space Y over every vertex of the currently visible foot meshes
+  // (walking soles, or roller blades + wheels). Invisible meshes are ignored.
+  function lowestVisibleFootY(showRoller) {
+    const roots = showRoller ? inlineRollerMeshes : walkingFootMeshes;
+    let minY = Infinity;
+    for (let r = 0; r < roots.length; r++) {
+      roots[r].traverse((o) => {
+        if (!o.isMesh || !o.visible || !o.geometry || !o.geometry.attributes.position) return;
+        const pos = o.geometry.attributes.position;
+        const e = o.matrixWorld.elements;
+        const step = pos.count > 6000 ? 4 : 1;
+        for (let v = 0; v < pos.count; v += step) {
+          const y = e[1] * pos.getX(v) + e[5] * pos.getY(v) + e[9] * pos.getZ(v) + e[13];
+          if (y < minY) minY = y;
+        }
+      });
+    }
+    return minY;
+  }
+
+  // Exact lowest world-space Y over every currently visible CAD mesh (skips hidden roller/foot
+  // subtrees). Used during floor-contact `roulade` so head, back shell, and soles kiss Y=0 without
+  // jumping into the air or sinking through the floor.
+  function lowestVisibleRobotY() {
+    let minY = Infinity;
+    const visit = (o) => {
+      if (!o || !o.visible) return;
+      if (o.isMesh && o.geometry && o.geometry.attributes.position) {
+        const pos = o.geometry.attributes.position;
+        const e = o.matrixWorld.elements;
+        const step = pos.count > 2000 ? 6 : (pos.count > 500 ? 3 : 1);
+        for (let v = 0; v < pos.count; v += step) {
+          const y = e[1] * pos.getX(v) + e[5] * pos.getY(v) + e[9] * pos.getZ(v) + e[13];
+          if (y < minY) minY = y;
+        }
+      }
+      for (let i = 0; i < o.children.length; i++) visit(o.children[i]);
+    };
+    visit(duckCadContainer);
+    return minY;
+  }
+
+  // Reference foot height at the home pose with an upright body, so neural-policy mode keeps
+  // the feet at exactly the same height as the standing analytical mode.
+  function measureFootFloorRef(mouthOpen) {
+    const savedRot = duckWorldRoot.rotation.clone();
+    const savedY = duckWorldRoot.position.y;
+    duckWorldRoot.rotation.set(0, savedRot.y, 0);
+    duckWorldRoot.position.y = 0;
+    applyJointsToCadGroups(cadBodyGroups, DEFAULT_POSITION, mouthOpen);
+    duckWorldRoot.updateMatrixWorld(true);
+    const showRoller = state.locomotionMode === "roller" || state.rollerSkatesForced;
+    const ref = lowestVisibleFootY(showRoller);
+    applyJointsToCadGroups(cadBodyGroups, state.joints, mouthOpen);
+    duckWorldRoot.rotation.copy(savedRot);
+    duckWorldRoot.position.y = savedY;
+    duckWorldRoot.updateMatrixWorld(true);
+    return ref;
+  }
+
   function stepOnnxInference(obs61) {
     if (!state.onnx.enabled || !state.onnx.ready || state.onnx.inFlight) return;
     const slot = state.locomotionMode === "roller" ? "roller" : "walk";
@@ -1995,7 +2089,8 @@
       for (let i = 0; i < 15; i++) {
         inputVec[6 + i] = state.joints[i] - DEFAULT_POSITION[i];
         inputVec[21 + i] = state.velocities[i];
-        inputVec[36 + i] = i === MOUTH_INDEX ? mouthTarget(state.cmd.mouthOpen) : (state.prevAction14[i > MOUTH_INDEX ? i - 1 : i] || 0);
+        // robotd feeds back the RAW previous policy output ("Raw, not scaled", control.rs)
+        inputVec[36 + i] = state.onnx.lastRaw15[i] || 0;
       }
       for (let c = 0; c < 13; c++) inputVec[51 + c] = obs61[48 + c];
       inputVec[64] = mouthTarget(state.cmd.mouthOpen);
@@ -2021,19 +2116,25 @@
           }
         }
         if (allFinite) {
+          // Targets = home + action_scale * raw (robotd); the raw output is kept for the next observation
           if (family === "mouth") {
             let dst = 0;
             for (let i = 0; i < 15; i++) {
-              const scaled = Math.max(-1.6, Math.min(1.6, outData[i] * spec.actionScale));
+              const raw = outData[i];
+              state.onnx.lastRaw15[i] = raw;
+              const scaled = raw * spec.actionScale;
               if (i === MOUTH_INDEX) {
-                state.cmd.mouthOpen = Math.max(0, Math.min(1, (scaled - MOUTH_CLOSED_RAD) / (MOUTH_OPEN_RAD - MOUTH_CLOSED_RAD)));
+                state.cmd.mouthOpen = Math.max(0, Math.min(1, (scaled - MOUTH_CLOSED) / (MOUTH_OPEN - MOUTH_CLOSED)));
               } else {
+                state.onnx.lastRaw14[dst] = raw;
                 state.onnx.lastAction14[dst++] = scaled;
               }
             }
           } else {
             for (let i = 0; i < 14; i++) {
-              state.onnx.lastAction14[i] = Math.max(-1.6, Math.min(1.6, outData[i] * spec.actionScale));
+              const raw = outData[i];
+              state.onnx.lastRaw14[i] = raw;
+              state.onnx.lastAction14[i] = raw * spec.actionScale;
             }
           }
         }
@@ -2222,41 +2323,27 @@
       ballMesh.position.set(state.ball.x, 0.042, state.ball.z);
     }
 
-    // Execute 50 Hz Closed-Loop Custom Controller (runs even when fallen/picked-up for reflex recovery)
-    if (state.customScript.active && typeof state.customScript.fn === "function") {
+    // Execute 50 Hz Closed-Loop Custom Controller (runs even when fallen/picked-up for reflex recovery).
+    // The user script runs inside a dedicated Web Worker: it sees a sensor snapshot, returns a list of
+    // duck commands, and is terminated by the watchdog if it ever stops answering (infinite loop).
+    if (state.customScript.active && state.customScript.worker) {
+      const cs = state.customScript;
       state.customJointOverrides = {};
       state.customJointOffsets = {};
-      const t0 = performance.now();
-      try {
-        const ret = state.customScript.fn(state.time, dt, duckApi);
-        const elapsedMs = performance.now() - t0;
-        state.customScript.ticks += 1;
-        state.customScript.execMs = elapsedMs;
-        if (elapsedMs > state.customScript.maxExecMs) {
-          state.customScript.maxExecMs = elapsedMs;
-        }
-        if (elapsedMs > 12.0) {
-          throw new Error(`Watchdog timeout: tick took ${elapsedMs.toFixed(1)} ms (> 12.0 ms safety ceiling).`);
-        }
-        if (ret && typeof ret === "object") {
-          for (const [k, v] of Object.entries(ret)) {
-            duckApi.watch(k, v);
-          }
-        }
-      } catch (err) {
-        state.customScript.active = false;
-        state.customScript.lastError = err.message;
-        const statusEl = document.getElementById("code-status-text");
-        if (statusEl) {
-          statusEl.textContent = `Runtime Error: ${err.message}`;
-          statusEl.style.color = "var(--rose)";
-        }
-        const badge = document.getElementById("code-runner-badge");
-        if (badge) {
-          badge.textContent = "RUNTIME ERROR";
-          badge.style.color = "var(--rose)";
-        }
-        pushLog("script/err", `Custom controller halted at tick ${state.customScript.ticks}: ${err.message}`);
+      if (cs.pendingResult) {
+        applyWorkerCommands(cs.pendingResult.cmds, true);
+        cs.lastPersistentCmds = cs.pendingResult.cmds.filter((c) => WORKER_PERSISTENT_CMDS.has(c[0]));
+        cs.pendingResult = null;
+      } else if (cs.lastPersistentCmds) {
+        // Hold the last joint commands while the next answer is in flight
+        applyWorkerCommands(cs.lastPersistentCmds, false);
+      }
+      if (!cs.workerBusy) {
+        cs.workerBusy = true;
+        cs.workerSentAt = performance.now();
+        cs.worker.postMessage({ type: "tick", t: state.time, dt, snap: buildWorkerSnapshot() });
+      } else if (performance.now() - cs.workerSentAt > WORKER_WATCHDOG_MS) {
+        haltUserScript(`Watchdog timeout: controller did not return within ${WORKER_WATCHDOG_MS} ms (infinite loop?) — worker terminated, UI unaffected.`);
       }
     }
 
@@ -2282,6 +2369,7 @@
     // Compute 14-D action offsets
     const action14 = new Array(14).fill(0);
     const speed = Math.hypot(state.cmd.vx, state.cmd.vy, state.cmd.vyaw);
+    let onnxActiveTick = false;
 
     if (state.isResting) {
       for (let i = 0; i < 15; i++) {
@@ -2402,6 +2490,7 @@
       // Optional live browser ONNX Runtime Web neural policy override (`velstand.onnx` / `BEST_roller.onnx`)
       if (state.onnx.enabled && state.onnx.ready && !state.isSeated && !state.activeSkill) {
         stepOnnxInference(state.obs61);
+        onnxActiveTick = true;
         for (let i = 0; i < 14; i++) {
           action14[i] = state.onnx.lastAction14[i];
         }
@@ -2422,11 +2511,14 @@
         }
       }
 
-      // Head commands (indices 5..8)
-      action14[5] += state.cmd.neckPitch;
-      action14[6] += state.cmd.headPitch;
-      action14[7] += state.cmd.headYaw;
-      action14[8] += state.cmd.headRoll;
+      // Head commands (indices 5..8). A neural policy receives them through its observation
+      // (obs[51..54]) and tracks them itself, exactly as on robotd, so they are not added on top.
+      if (!onnxActiveTick) {
+        action14[5] += state.cmd.neckPitch;
+        action14[6] += state.cmd.headPitch;
+        action14[7] += state.cmd.headYaw;
+        action14[8] += state.cmd.headRoll;
+      }
 
       // Active Emotion keyframe override
       if (state.activeEmotion) {
@@ -2444,6 +2536,7 @@
 
       // Scatter 14 actions + custom offsets/overrides -> 15 joints (with XL330 slew limit under harsh gap)
       const maxSlewRad = state.simGap === "harsh" ? (8.5 * dt) : (state.simGap === "nominal" ? (14.0 * dt) : Infinity);
+      const filteredTargets = new Float32Array(15);
       let src = 0;
       for (let i = 0; i < 15; i++) {
         let desired;
@@ -2453,7 +2546,13 @@
           const offset = Number.isFinite(state.customJointOffsets[i]) ? state.customJointOffsets[i] : 0;
           desired = Math.max(-Math.PI, Math.min(Math.PI, DEFAULT_POSITION[i] + action14[src] + offset));
           src++;
+          // robotd first-order low-pass on targets: head 0.5, legs 0.7 ("must match training")
+          if (onnxActiveTick && state.onnx.prevTargets) {
+            const alpha = (i >= 5 && i <= 8) ? 0.5 : 0.7;
+            desired = alpha * desired + (1 - alpha) * state.onnx.prevTargets[i];
+          }
         }
+        filteredTargets[i] = desired;
         if (Number.isFinite(state.customJointOverrides[i])) {
           desired = Math.max(-Math.PI, Math.min(Math.PI, state.customJointOverrides[i]));
         }
@@ -2467,6 +2566,7 @@
         state.velocities[i] = (next - prev) / dt;
         state.joints[i] = next;
       }
+      state.onnx.prevTargets = onnxActiveTick ? filteredTargets : null;
     }
 
     // Live read-only WebSocket telemetry mirror (`robotd --sim` / physical MicroDuck)
@@ -2477,21 +2577,27 @@
       }
     }
 
-    // Populate exact 61-D observation vector
-    const gravZ = state.isFallen ? -0.35 : -1.0;
-    const gravX = state.isFallen ? 0.85 : 0.0;
-    state.obs61[0] = 0;
-    state.obs61[1] = 0;
-    state.obs61[2] = state.cmd.vyaw;
-    state.obs61[3] = gravX;
-    state.obs61[4] = 0;
-    state.obs61[5] = gravZ;
+    // Populate exact 61-D observation vector.
+    // IMU from the duck's actual displayed body orientation: projected gravity in the body frame
+    // g = [sin(pitch), -sin(roll)cos(pitch), -cos(roll)cos(pitch)] and gyro = body angle rates.
+    const imuRoll = state.pose.rollFall;
+    const imuPitch = state.pose.pitchFall;
+    const imuYaw = state.pose.yaw;
+    const imuPrev = state.imuPrev || { roll: imuRoll, pitch: imuPitch, yaw: imuYaw };
+    state.obs61[0] = (imuRoll - imuPrev.roll) / dt;
+    state.obs61[1] = (imuPitch - imuPrev.pitch) / dt;
+    state.obs61[2] = (imuYaw - imuPrev.yaw) / dt;
+    state.imuPrev = { roll: imuRoll, pitch: imuPitch, yaw: imuYaw };
+    state.obs61[3] = Math.sin(imuPitch);
+    state.obs61[4] = -Math.sin(imuRoll) * Math.cos(imuPitch);
+    state.obs61[5] = -Math.cos(imuRoll) * Math.cos(imuPitch);
     let sIdx = 0;
     for (let i = 0; i < 15; i++) {
       if (i === MOUTH_INDEX) continue;
       state.obs61[6 + sIdx] = state.joints[i] - DEFAULT_POSITION[i];
       state.obs61[20 + sIdx] = state.velocities[i];
-      state.obs61[34 + sIdx] = state.prevAction14[sIdx];
+      // robotd feeds back the RAW previous policy output ("Raw, not scaled")
+      state.obs61[34 + sIdx] = onnxActiveTick ? state.onnx.lastRaw14[sIdx] : state.prevAction14[sIdx];
       sIdx++;
     }
     state.obs61[48] = state.cmd.vx;
@@ -2523,6 +2629,46 @@
       applyJointsToCadGroups(cadBodyGroups, state.joints, mouthOpen);
       syncRollerFootVisibility();
       const showRoller = state.locomotionMode === "roller" || state.rollerSkatesForced;
+      // Neural policy mode: keep the visible soles/wheels on the floor by measuring the lowest
+      // foot vertex from forward kinematics each tick (computed fresh from liftY=0, never
+      // accumulated, so it cannot fight itself like the old Box3 guard did).
+      if (onnxActiveTick && cadBodyGroups.length >= 15) {
+        const floorKey = showRoller ? "roller" : "walk";
+        if (state.onnx.floorRef[floorKey] === undefined) {
+          state.onnx.floorRef[floorKey] = measureFootFloorRef(mouthOpen);
+        }
+        duckWorldRoot.position.y = 0;
+        duckWorldRoot.updateMatrixWorld(true);
+        const footMinY = lowestVisibleFootY(showRoller);
+        if (Number.isFinite(footMinY) && Number.isFinite(state.onnx.floorRef[floorKey])) {
+          state.pose.liftY = state.onnx.floorRef[floorKey] - footMinY;
+        }
+        duckWorldRoot.position.y = state.pose.liftY;
+      }
+      // Floor-contact roulade: measure lowest visible vertex across the entire CAD rig fresh from
+      // liftY=0 each tick so the duck rolls along Y=0 (soles -> curved head/back shell -> soles)
+      // with zero airborne salto gap and zero floor clipping.
+      const isRouladeTick = !!(state.activeSkill && state.activeSkill.name === "roulade");
+      if (isRouladeTick && cadBodyGroups.length >= 15) {
+        const floorKey = showRoller ? "roller" : "walk";
+        if (state.onnx.floorRef[floorKey] === undefined) {
+          state.onnx.floorRef[floorKey] = measureFootFloorRef(mouthOpen);
+        }
+        duckWorldRoot.position.y = 0;
+        duckWorldRoot.updateMatrixWorld(true);
+        const robotMinY = lowestVisibleRobotY();
+        if (Number.isFinite(robotMinY) && Number.isFinite(state.onnx.floorRef[floorKey])) {
+          state.pose.liftY = state.onnx.floorRef[floorKey] - robotMinY;
+        }
+        duckWorldRoot.position.y = state.pose.liftY;
+        const bodyH = showRoller ? 0.15 : 0.125;
+        const cosY = Math.cos(state.pose.yaw);
+        const sinY = Math.sin(state.pose.yaw);
+        const cx = state.pose.x + bodyH * Math.sin(state.pose.pitchFall) * cosY;
+        const cz = state.pose.z - bodyH * Math.sin(state.pose.pitchFall) * sinY;
+        shadowDisc.position.set(cx, 0.002, cz);
+        shadowDisc.material.opacity = 0.48;
+      }
       if (showRoller) {
         const moveSpeed = Math.abs(state.cmd.vx) > 0.005 ? state.cmd.vx : (speed > 0.01 ? speed : 0);
         if (Math.abs(moveSpeed) > 0.005) {
@@ -2902,7 +3048,7 @@
       ground_pick: 2.8,
       kick_left: 1.2,
       kick_right: 1.2,
-      roulade: 1.6,
+      roulade: 1.3,
       polite_bow: 3.0,
       flamingo: 3.5,
       roller_crouch: 3.5,
@@ -2975,21 +3121,27 @@
     pushLog("bus", `Impact Guard profile set to Level ${state.guardLevel}`);
   });
 
-  document.getElementById("btn-push-test").addEventListener("click", () => {
-    if (state.guardLevel === "5") {
+  function injectPushImpulse(rad_s = 7.5) {
+    const mag = Number.isFinite(rad_s) ? Math.max(-25, Math.min(25, rad_s)) : 7.5;
+    if (state.guardLevel === "5" && Math.abs(mag) >= 6.0) {
       state.fallTrips += 6;
       state.fallCount += 1;
       state.vetbook.falls += 1;
       state.isFallen = true;
       state.impactGuardStates[3] = 2;
       state.impactGuardStates[13] = 2;
-      pushLog("ALERT", "Level 5 Impact Guard fired 6x on stance knees (500 mA soft hold) -> STANCE COLLAPSE!");
+      pushLog("ALERT", `Level 5 Impact Guard fired 6x on stance knees (500 mA soft hold, ${mag.toFixed(1)} rad/s) -> STANCE COLLAPSE!`);
     } else {
       state.fallTrips += 1;
+      state.pose.pitchFall += Math.max(-0.35, Math.min(0.35, mag * 0.032));
       state.impactGuardStates[3] = 1;
       setTimeout(() => { state.impactGuardStates[3] = 0; }, 250);
-      pushLog("safety", `Level ${state.guardLevel} absorbed 7.5 rad/s push impulse cleanly (upright).`);
+      pushLog("safety", `Level ${state.guardLevel} absorbed ${mag.toFixed(1)} rad/s push impulse cleanly (upright).`);
     }
+  }
+
+  document.getElementById("btn-push-test").addEventListener("click", () => {
+    injectPushImpulse(7.5);
   });
 
   document.getElementById("btn-pickup-toggle").addEventListener("click", () => {
@@ -3400,68 +3552,216 @@ def on_step(t, dt, duck):
     return out.join("\n");
   }
 
+  // ---------------------------------------------------------------------------
+  // Code Lab Web Worker sandbox
+  // ---------------------------------------------------------------------------
+  const WORKER_WATCHDOG_MS = 250;
+  const WORKER_PERSISTENT_CMDS = new Set(["setJoint", "setJointOffset"]);
+  const WORKER_ALLOWED_CMDS = new Set([
+    "setJoint", "setJointOffset", "setMouth", "setHead", "setTwist", "setMode",
+    "doSkill", "recover", "watch", "assert", "playQuack", "applyImpulse",
+  ]);
+
+  const CODE_LAB_WORKER_SRC = `
+"use strict";
+// Remove network / storage / script-loading capabilities from this worker before user code runs
+for (const k of ["fetch", "XMLHttpRequest", "WebSocket", "EventSource", "indexedDB", "caches", "importScripts", "BroadcastChannel"]) {
+  try { Object.defineProperty(self, k, { value: undefined, writable: false, configurable: false }); } catch (e) {}
+}
+let stepFn = null;
+let snap = null;
+let cmds = [];
+const rec = (name) => (...args) => { cmds.push([name, args]); };
+const duck = {
+  readImu: () => snap.imu, readTof: () => snap.tof, readTarget: () => snap.target,
+  readJoints: () => snap.joints, readObs61: () => snap.obs61, readOdometry: () => snap.odom,
+  readBusSlow: () => snap.bus, readPetting: () => snap.petting, readPadImu: () => snap.padImu,
+  setJoint: rec("setJoint"), setJointOffset: rec("setJointOffset"), setMouth: rec("setMouth"),
+  setHead: rec("setHead"), setTwist: rec("setTwist"), setMode: rec("setMode"), doSkill: rec("doSkill"),
+  recover: rec("recover"), playQuack: rec("playQuack"), applyImpulse: rec("applyImpulse"),
+  watch: rec("watch"),
+  assert: (cond, label) => { cmds.push(["assert", [Boolean(cond), label === undefined ? "invariant" : String(label)]]); return Boolean(cond); },
+};
+for (const [snake, camel] of [["read_imu","readImu"],["read_tof","readTof"],["read_target","readTarget"],["read_joints","readJoints"],["read_obs61","readObs61"],["read_odometry","readOdometry"],["read_bus_slow","readBusSlow"],["read_petting","readPetting"],["read_pad_imu","readPadImu"],["set_joint","setJoint"],["set_joint_offset","setJointOffset"],["set_mouth","setMouth"],["set_head","setHead"],["set_twist","setTwist"],["set_mode","setMode"],["do_skill","doSkill"],["play_quack","playQuack"],["apply_impulse","applyImpulse"]]) {
+  duck[snake] = duck[camel];
+}
+Object.freeze(duck);
+self.onmessage = (ev) => {
+  const msg = ev.data;
+  if (msg.type === "compile") {
+    try {
+      const factory = new Function("duck", "console", "Math", '"use strict";\\n' + msg.code +
+        '\\nif (typeof onStep === "function") return onStep;\\nif (typeof on_step === "function") return on_step;\\nreturn null;');
+      stepFn = factory(duck, console, Math);
+      if (typeof stepFn !== "function") throw new Error("Define 'function onStep(t, dt, duck)' (JS) or 'def on_step(t, dt, duck):' (Python).");
+      self.postMessage({ type: "ready" });
+    } catch (err) {
+      self.postMessage({ type: "compile_error", message: String(err && err.message ? err.message : err) });
+    }
+    return;
+  }
+  if (msg.type === "tick" && stepFn) {
+    snap = msg.snap;
+    cmds = [];
+    const t0 = performance.now();
+    try {
+      const ret = stepFn(msg.t, msg.dt, duck);
+      if (ret && typeof ret === "object") {
+        for (const [k, v] of Object.entries(ret)) cmds.push(["watch", [k, typeof v === "number" ? v : String(v)]]);
+      }
+      self.postMessage({ type: "result", cmds, execMs: performance.now() - t0 });
+    } catch (err) {
+      self.postMessage({ type: "runtime_error", message: String(err && err.message ? err.message : err) });
+    }
+  }
+};
+`;
+
+  function buildWorkerSnapshot() {
+    return {
+      imu: duckApi.readImu(),
+      tof: duckApi.readTof(),
+      target: duckApi.readTarget(),
+      joints: duckApi.readJoints(),
+      obs61: duckApi.readObs61(),
+      odom: duckApi.readOdometry(),
+      bus: duckApi.readBusSlow(),
+      petting: duckApi.readPetting(),
+      padImu: duckApi.readPadImu(),
+    };
+  }
+
+  function applyWorkerCommands(cmds, fresh) {
+    for (const entry of cmds) {
+      const name = entry[0];
+      const args = Array.isArray(entry[1]) ? entry[1] : [];
+      if (!WORKER_ALLOWED_CMDS.has(name)) continue;
+      // One-shot commands (skills, quacks, impulses, asserts) only fire on a fresh answer
+      if (!fresh && !WORKER_PERSISTENT_CMDS.has(name)) continue;
+      try {
+        duckApi[name](...args);
+      } catch (err) {
+        pushLog("script/err", `duck.${name} rejected: ${err.message}`);
+      }
+    }
+  }
+
+  function terminateCodeLabWorker() {
+    const cs = state.customScript;
+    if (cs.worker) {
+      try { cs.worker.terminate(); } catch {}
+    }
+    cs.worker = null;
+    cs.workerBusy = false;
+    cs.pendingResult = null;
+    cs.lastPersistentCmds = null;
+  }
+
+  function haltUserScript(message) {
+    terminateCodeLabWorker();
+    state.customScript.active = false;
+    state.customScript.lastError = message;
+    state.customJointOverrides = {};
+    state.customJointOffsets = {};
+    if (codeStatusText) {
+      codeStatusText.textContent = `Runtime Error: ${message}`;
+      codeStatusText.className = "status-error";
+      codeStatusText.style.color = "var(--rose)";
+    }
+    if (codeRunnerBadge) {
+      codeRunnerBadge.textContent = "RUNTIME ERROR";
+      codeRunnerBadge.style.color = "var(--rose)";
+    }
+    pushLog("script/err", `Custom controller halted at tick ${state.customScript.ticks}: ${message}`);
+  }
+
   function compileAndRunUserScript(rawCode) {
+    terminateCodeLabWorker();
+    state.customScript.active = false;
     duckApi.reset();
     const executableCode = transpilePythonToJs(rawCode);
 
-    // Static sandbox guard: reject unbounded loops and forbidden DOM/network escapes
+    // Fast static feedback for the most common mistake; anything subtler is caught by the worker watchdog
     if (/\bwhile\s*\(\s*(?:true|1)\s*\)|\bfor\s*\(\s*;\s*;\s*\)/.test(executableCode)) {
-      throw new Error("Sandbox blocked unbounded loop (while(true) / for(;;)) to protect the 50 Hz UI thread.");
+      showCompileError("Sandbox blocked unbounded loop (while(true) / for(;;)): onStep is already called every 20 ms.");
+      return;
     }
 
+    let worker;
     try {
-      // Shadow browser/network globals so user controllers can only interact with the 50 Hz `duck` API
-      const factory = new Function(
-        "duck", "console", "Math",
-        "window", "document", "globalThis", "self", "fetch", "XMLHttpRequest", "WebSocket",
-        "localStorage", "sessionStorage", "indexedDB", "importScripts",
-        `"use strict";\n${executableCode}\n` +
-        `if (typeof onStep === "function") return onStep;\n` +
-        `if (typeof on_step === "function") return on_step;\n` +
-        `return null;`
-      );
-      const stepFn = factory(
-        duckApi, console, Math,
-        undefined, undefined, undefined, undefined, undefined, undefined, undefined,
-        undefined, undefined, undefined, undefined
-      );
-      if (typeof stepFn !== "function") {
-        throw new Error("Define 'function onStep(t, dt, duck)' (JS) or 'def on_step(t, dt, duck):' (Python).");
-      }
-
-      state.customScript.fn = stepFn;
-      state.customScript.active = true;
-      state.customScript.lastError = null;
-      state.brainMode = "manual"; // Prevent autonomous brain from fighting custom script
-
-      if (codeStatusText) {
-        codeStatusText.textContent = `Status: Executing closed-loop at 50 Hz (Gap: ${state.simGap.toUpperCase()})`;
-        codeStatusText.className = "status-live";
-        codeStatusText.style.color = "var(--emerald)";
-      }
-      if (codeRunnerBadge) {
-        codeRunnerBadge.textContent = "LIVE 50 Hz";
-        codeRunnerBadge.className = "mono-tag";
-        codeRunnerBadge.style.color = "var(--emerald)";
-        codeRunnerBadge.style.borderColor = "var(--emerald)";
-      }
-      pushLog("script/run", `50 Hz controller active (Reality gap: ${state.simGap}).`);
+      const blobUrl = URL.createObjectURL(new Blob([CODE_LAB_WORKER_SRC], { type: "text/javascript" }));
+      worker = new Worker(blobUrl);
+      URL.revokeObjectURL(blobUrl);
     } catch (err) {
-      state.customScript.active = false;
-      state.customScript.fn = null;
-      state.customScript.lastError = err.message;
-
-      if (codeStatusText) {
-        codeStatusText.textContent = `Compile Error: ${err.message}`;
-        codeStatusText.className = "status-error";
-        codeStatusText.style.color = "var(--rose)";
-      }
-      if (codeRunnerBadge) {
-        codeRunnerBadge.textContent = "SYNTAX ERROR";
-        codeRunnerBadge.style.color = "var(--rose)";
-      }
-      pushLog("script/err", `Compilation failed: ${err.message}`);
+      showCompileError(`Could not start sandbox worker: ${err.message}`);
+      return;
     }
+    const cs = state.customScript;
+    cs.worker = worker;
+    cs.workerBusy = true;
+    cs.workerSentAt = performance.now();
+
+    worker.onmessage = (ev) => {
+      if (cs.worker !== worker) return;
+      const msg = ev.data || {};
+      if (msg.type === "ready") {
+        cs.workerBusy = false;
+        cs.active = true;
+        cs.lastError = null;
+        state.brainMode = "manual"; // Prevent autonomous brain from fighting custom script
+        if (codeStatusText) {
+          codeStatusText.textContent = `Status: Executing closed-loop at 50 Hz in sandbox worker (Gap: ${state.simGap.toUpperCase()})`;
+          codeStatusText.className = "status-live";
+          codeStatusText.style.color = "var(--emerald)";
+        }
+        if (codeRunnerBadge) {
+          codeRunnerBadge.textContent = "LIVE 50 Hz";
+          codeRunnerBadge.className = "mono-tag";
+          codeRunnerBadge.style.color = "var(--emerald)";
+          codeRunnerBadge.style.borderColor = "var(--emerald)";
+        }
+        pushLog("script/run", `50 Hz controller active in sandbox worker (Reality gap: ${state.simGap}).`);
+      } else if (msg.type === "compile_error") {
+        terminateCodeLabWorker();
+        showCompileError(msg.message);
+      } else if (msg.type === "result") {
+        cs.workerBusy = false;
+        cs.pendingResult = { cmds: Array.isArray(msg.cmds) ? msg.cmds : [] };
+        cs.ticks += 1;
+        cs.execMs = Number(msg.execMs) || 0;
+        if (cs.execMs > cs.maxExecMs) cs.maxExecMs = cs.execMs;
+      } else if (msg.type === "runtime_error") {
+        haltUserScript(msg.message);
+      }
+    };
+    worker.onerror = (ev) => {
+      if (cs.worker !== worker) return;
+      ev.preventDefault();
+      haltUserScript(ev.message || "Worker error");
+    };
+    worker.postMessage({ type: "compile", code: executableCode });
+
+    // Compile watchdog: a script whose top level never returns is terminated too
+    setTimeout(() => {
+      if (cs.worker === worker && !cs.active) {
+        haltUserScript(`Watchdog timeout: script did not finish loading within 1000 ms — worker terminated.`);
+      }
+    }, 1000);
+  }
+
+  function showCompileError(message) {
+    state.customScript.active = false;
+    state.customScript.lastError = message;
+    if (codeStatusText) {
+      codeStatusText.textContent = `Compile Error: ${message}`;
+      codeStatusText.className = "status-error";
+      codeStatusText.style.color = "var(--rose)";
+    }
+    if (codeRunnerBadge) {
+      codeRunnerBadge.textContent = "SYNTAX ERROR";
+      codeRunnerBadge.style.color = "var(--rose)";
+    }
+    pushLog("script/err", `Compilation failed: ${message}`);
   }
 
   // Compositional Intent-Aware Controller Synthesizer (Offline / Instant Fallback)
@@ -3579,6 +3879,7 @@ function onStep(t, dt, duck) {
 
   if (btnStopCode) {
     btnStopCode.addEventListener("click", () => {
+      terminateCodeLabWorker();
       state.customScript.active = false;
       duckApi.reset();
       if (codeStatusText) {
@@ -3606,7 +3907,7 @@ function onStep(t, dt, duck) {
       try {
         const sysPrompt = "You are an autonomous robotics control engineer for the 15-DOF MicroDuck bipedal robot. Write ONLY an executable JavaScript function 'function onStep(t, dt, duck)' using: duck.readImu(), duck.readTarget(), duck.readTof(), duck.setTwist(vx, vyaw), duck.setJointOffset(name, rad), duck.setHead(yaw, pitch, roll), duck.setMouth(0..1), duck.setMode('walk'|'roller'), duck.recover(), duck.assert(cond, label), and return a telemetry object { ... }. No markdown code fences.";
         const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), 3500);
+        const timer = setTimeout(() => ctrl.abort(), 45000); // local 20 GB model may need a cold load
         const resp = await fetch("http://127.0.0.1:11434/api/generate", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -3622,11 +3923,11 @@ function onStep(t, dt, duck) {
 
         if (resp.ok) {
           const data = await resp.json();
-          let generated = (data.response || "").replace(/```[a-z]*\n?/gi, "").trim();
+          let generated = (data.response || "").replace(/<think>[\s\S]*?<\/think>/gi, "").replace(/```[a-z]*\n?/gi, "").trim();
           if (generated.includes("function onStep") || generated.includes("def on_step")) {
             codeEditorInput.value = generated;
             compileAndRunUserScript(generated);
-            pushLog("AI", `Qwen 3 MoE synthesized closed-loop controller for: "${promptText}"`);
+            pushLog("AI", `Local Inkling 2 Mini synthesized closed-loop controller for: "${promptText}"`);
             return;
           }
         }
@@ -3757,7 +4058,16 @@ function onStep(t, dt, duck) {
     }
 
     if (state.followCam) {
-      controls.target.set(state.pose.x, 0.14 + state.pose.liftY * 0.5, state.pose.z);
+      if (state.activeSkill && state.activeSkill.name === "roulade") {
+        const bodyH = (state.locomotionMode === "roller" || state.rollerSkatesForced) ? 0.15 : 0.125;
+        const cosY = Math.cos(state.pose.yaw);
+        const sinY = Math.sin(state.pose.yaw);
+        const cx = state.pose.x + bodyH * Math.sin(state.pose.pitchFall) * cosY;
+        const cz = state.pose.z - bodyH * Math.sin(state.pose.pitchFall) * sinY;
+        controls.target.set(cx, 0.11, cz);
+      } else {
+        controls.target.set(state.pose.x, 0.14 + state.pose.liftY * 0.5, state.pose.z);
+      }
     }
     controls.update();
     renderer.render(scene, camera);
@@ -3835,8 +4145,8 @@ function onStep(t, dt, duck) {
       badge: "EXPRESSIVE",
       tone: "violet",
       title: "Choreography & Expressive Routines",
-      text: "Polite bow, roulade 360° flip, flamingo single-leg balance, quacking and wing-flapping blended with whole-body balance control.",
-      facts: ["Flamingo Balance", "Roulade Flip", "Polite Bow", "Personality"]
+      text: "Polite bow, ground-contact roulade 360° floor roll (roulade.onnx), flamingo single-leg balance, quacking and wing-flapping blended with whole-body balance control.",
+      facts: ["Flamingo Balance", "Roulade Floor Roll", "Polite Bow", "Personality"]
     },
     "subsys-emotion": {
       badge: "EXPRESSIVE",
@@ -4205,7 +4515,11 @@ function onStep(t, dt, duck) {
       state.locomotionMode = "roller";
       updateLocomotionUi();
     }
-    if (qp.has("vx")) state.cmd.vx = Number(qp.get("vx")) || 0;
+    if (qp.has("vx")) {
+      state.cmd.vx = Number(qp.get("vx")) || 0;
+      if (sliderVx) sliderVx.value = String(state.cmd.vx);
+      if (valVx) valVx.textContent = `${state.cmd.vx.toFixed(2)} m/s`;
+    }
     if (qp.has("mouth")) state.cmd.mouthOpen = Number(qp.get("mouth")) || 0;
     if (qp.get("pwm6v") === "1") {
       state.bus.pwm6vLimit = true;

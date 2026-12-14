@@ -26,6 +26,7 @@ An interactive **50 Hz Digital Twin, Safety Verification Suite, and WebGL 3D Sim
 
 2. **50 Hz Closed-Loop Code Lab, Sim-to-Real Gap Injector & AI Controller Synthesizer**
    - Live in-browser 50 Hz closed-loop execution engine (`⌘/Ctrl + Enter` hot-swap): write JavaScript (`function onStep(t, dt, duck)`) or multi-branch Python (`def on_step(t, dt, duck):` via an indentation-aware transpiler) to test feedback controllers in real time.
+   - **Sandboxed in a Web Worker:** your controller runs off the UI thread with network/storage APIs removed. Each tick it receives a sensor snapshot and returns `duck` commands (one tick of latency, like a real control loop). If it stops answering for 250 ms (e.g. an infinite loop) the worker is terminated and the 3D view keeps running.
    - Ground-truth closed-loop `duck` API:
      - **Sensors & State:** `duck.readImu()`, `duck.readTarget()` (pose, SE(2) laser dot & soccer ball bearing/distance), `duck.readTof()`, `duck.readJoints()`, `duck.readObs61()`.
      - **Actuation & Recovery:** `duck.setJointOffset(name, deltaRad)`, `duck.setJoint(name, absRad)`, `duck.setTwist(vx, vyaw, vy)`, `duck.setHead(yaw, pitch, roll)`, `duck.setMouth(ratio)`, `duck.setMode('walk'|'roller')`, `duck.doSkill(name)`, `duck.recover()`, `duck.playQuack()`, `duck.applyImpulse(rad_s)`.
@@ -37,11 +38,12 @@ An interactive **50 Hz Digital Twin, Safety Verification Suite, and WebGL 3D Sim
      3. *Autonomous Soccer Striker FSM* (`soccer_fsm`)
      4. *VL53L5CX ToF Repulsion & Theremin* (`tof_beatbox`)
      5. *Python: Figure-8 Roller Skate CPG Carver* (`python_style`)
-   - **AI Controller Synthesizer:** Queries local Ollama (`qwen3:30b-a3b`) when available, with an instant offline intent-aware compositional controller synthesizer fallback.
+   - **AI Controller Synthesizer:** Queries local Ollama (`inkling-2-mini:latest`) when available, with an instant offline intent-aware compositional controller synthesizer fallback.
 
 3. **50 Hz Control Loop (`dt = 0.02 s`), Model API v3 (`61-D` / `65-D`) & HTML5 Gamepad**
    - Faithfully models both upstream `pollen-robotics/microduck` v0.24.2 policy families: legacy **61-D → 14-action** (`mouth` excluded) and **Model API v3 65-D → 15-action** (mouth-driven policies auto-detected by tensor shape, refusing mixed shapes).
-   - Live browser **ONNX Runtime Web** policy inference (`velstand.onnx`, `BEST_roller.onnx`, `BEST_roller_crouch.onnx` with LSTM `h_in`/`c_in` state tracking and HUD toggle) + deterministic Analytical CPG fallback when offline.
+   - Live browser **ONNX Runtime Web** policy inference (`velstand.onnx`, `BEST_roller.onnx` with LSTM `h_in`/`c_in` state tracking, plus `pickup_detector.onnx`), toggled with the **`Policy:`** HUD chip, running fully offline from `web/assets/ort/` with an Analytical CPG fallback. Targets follow the official `robotd` rules: `home + action_scale × raw` (walk `0.9`, roller `0.8`), the raw previous action fed back into the observation, and the trained first-order low-pass (head `0.5`, legs `0.7`).
+   - **Limits of neural mode:** there is no physics engine, so the IMU part of the observation comes from the animated body pose and the feet are kept on the floor geometrically. Expect the gait to look plausible, not identical to the real robot.
    - **HTML5 Gamepad API (`padd` Curves):** Connect an Xbox, PlayStation, or 8BitDo controller for cubic stick response, asymmetric roller speeds (`+0.60 / -0.50 m/s`), and `A`/`B`/`X`/`Y`/`LB`/`RB` triggers, with automatic game-stop safety when switching `walk ↔ roller` (upstream PR `#679`).
 
 4. **Hardware Safety & Impact Guard Failure Laboratory**
@@ -105,7 +107,17 @@ python3 -m http.server 8778 --bind 127.0.0.1 --directory web
 
 Then open **`http://127.0.0.1:8778`** in Chrome, Firefox, or Safari.
 
-### 4. Run the Verification Test Suite
+### 4. (Optional) Drive the 3D Twin from `robotd --sim` or Live Telemetry
+
+Start the bridge, which speaks the upstream `RemoteIo` protocol on TCP and mirrors every frame to the browser over a read-only WebSocket:
+
+```bash
+python3 src/remote_io_bridge.py --tcp-port 7801 --ws-port 8781
+```
+
+Point the upstream `robotd --sim` daemon (or `scripts/duck-sim` in `pollen-robotics/microduck`) at `127.0.0.1:7801`, then click **`Live WS: Off`** in the viewport HUD. The duck now shows the joint angles `robotd` commands. The mirror is read-only: nothing in the browser can send commands back.
+
+### 5. Run the Verification Test Suite
 
 ```bash
 bash run_tests.sh
@@ -120,19 +132,25 @@ bash run_tests.sh
 ├── LICENSE                          # Apache-2.0 license + upstream attribution notice
 ├── README.md                        # Project documentation & upstream references
 ├── .gitignore                       # Excludes secrets, PII, and upstream clones/binaries
-├── run_tests.sh                     # Deterministic pytest runner
+├── run_tests.sh                     # pytest + Node.js regression runner
+├── pyproject.toml                   # Packaging & pytest configuration
+├── .github/workflows/ci.yml         # GitHub Actions: pytest + JS syntax + JS regression tests
 ├── scripts/
-│   └── fetch_upstream_assets.sh     # Clones upstream repos & builds local web/assets/
+│   ├── fetch_upstream_assets.sh     # Clones upstream repos & builds local web/assets/ (incl. offline ONNX runtime)
+│   └── research/                    # One-off AI research & generation scripts (not part of the simulator)
 ├── src/
-│   ├── models.py                    # 15-DOF joint definitions, actuator constants & limits
-│   ├── kinematics_obs.py            # SE(3) forward kinematics, 61-D obs & 63-D pickup features
+│   ├── models.py                    # 15-DOF joint definitions, actuator constants, ~6 V Goal PWM
+│   ├── kinematics_obs.py            # SE(3) forward kinematics, 61-D / 65-D obs & 63-D pickup features
 │   ├── prehardware_subsystems.py    # ALPHA16 odometry, XL330 0x8A registers, maploc, pet-detect, pad-imu
-│   ├── remote_io_bridge.py          # Drop-in RemoteIo TCP JSON server (duck-control/src/sim.rs PROTOCOL=1)
+│   ├── remote_io_bridge.py          # RemoteIo TCP server (PROTOCOL=1) + read-only WebSocket mirror
 │   ├── sim_engine.py                # 50 Hz physics engine, safety guards & Impact Guard model
 │   ├── extract_ground_truth.py      # Extracts CAD rig, MJCF, emotions & ONNX from upstream
 │   └── build_xgoduck_stl_assets.py  # Catalogs & converts XGO-Duck V2/V5 STL hardware shells
 ├── tests/
-│   └── test_microduck_sim.py        # 15 deterministic unit, closed-loop, RemoteIo & pre-hardware tests
+│   ├── test_microduck_sim.py        # Unit, closed-loop, RemoteIo & pre-hardware tests
+│   ├── test_remote_io_bridge.py     # TCP protocol + WebSocket mirror integration tests
+│   ├── test_v024_upstream_sync.py   # Model API v3 & ~6 V Goal PWM tests
+│   └── js/kinematics.test.js        # Node.js regression guards for the web simulator
 ├── docs/
 │   └── CHEATSHEET_MASTER_GUIDE.md   # Deep architectural & hardware reference guide
 └── web/

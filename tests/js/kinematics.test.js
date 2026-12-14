@@ -76,10 +76,26 @@ test("index.html wires viewport, onnxruntime-web, WS bridge, 6V PWM, and simulat
   assert.match(indexSource, /id="hud-gamepad-status"/);
 });
 
-test("security guard: Code Lab shadows DOM/network globals and enforces watchdog timeout", () => {
-  assert.match(simSource, /"window",\s*"document",\s*"globalThis",\s*"self",\s*"fetch"/);
+test("security guard: Code Lab runs user scripts in a terminable Web Worker with a watchdog", () => {
+  assert.match(simSource, /new Worker\(/);
+  assert.match(simSource, /worker\.terminate\(\)/);
   assert.match(simSource, /Watchdog timeout/);
+  assert.match(simSource, /WORKER_WATCHDOG_MS\s*=\s*250/);
   assert.match(simSource, /Sandbox blocked unbounded loop/);
+  // Network / storage capabilities are removed from the worker scope before user code runs
+  assert.match(simSource, /"fetch", "XMLHttpRequest", "WebSocket", "EventSource", "indexedDB"/);
+  // The old in-page `new Function` execution path must be gone
+  assert.equal(/state\.customScript\.fn\(/.test(simSource), false);
+});
+
+test("neural policy matches official robotd: 0.9 walk scale, raw action feedback, low-pass, real IMU, floor contact", () => {
+  assert.match(simSource, /walk: \{ url: "assets\/policies\/velstand\.onnx", actionScale: 0\.9/);
+  assert.match(simSource, /state\.onnx\.lastRaw14\[i\] = raw;/);
+  assert.match(simSource, /onnxActiveTick \? state\.onnx\.lastRaw14\[sIdx\] : state\.prevAction14\[sIdx\]/);
+  assert.match(simSource, /const alpha = \(i >= 5 && i <= 8\) \? 0\.5 : 0\.7;/);
+  assert.match(simSource, /state\.obs61\[3\] = Math\.sin\(imuPitch\);/);
+  assert.match(simSource, /function lowestVisibleFootY/);
+  assert.equal(/Math\.max\(-1\.6, Math\.min\(1\.6, outData/.test(simSource), false);
 });
 
 test("ONNX WASM local config, pickup_detector, WS mirror, ~6V PWM, and Gamepad hooks exist", () => {
@@ -95,4 +111,23 @@ test("upstream v0.24.2 guards: Model API v3 (65,15) detection & mode switch disa
   assert.match(simSource, /obsDim === 65 && actDim === 15/);
   assert.match(simSource, /Unsupported ONNX policy shape/);
   assert.match(simSource, /Mode switch turned off active autonomous game first/);
+});
+
+test("regression guard: roulade is a ground-contact floor roll (no 22cm airborne salto)", () => {
+  const rouladeMatch = simSource.match(/case\s+"roulade":\s*\{([\s\S]*?)break;/);
+  assert.ok(rouladeMatch, "roulade skill case must exist");
+  const body = rouladeMatch[1];
+  assert.equal(/0\.22\s*\*\s*Math\.sin/.test(body), false, "roulade must not launch 22cm airborne salto");
+  assert.match(body, /pose\.liftY\s*=\s*0\s*;/);
+  assert.match(body, /a\[5\]\s*=\s*-0\.75\s*\*\s*preCrouch/);
+  assert.match(simSource, /function lowestVisibleRobotY\(\)/);
+  assert.match(simSource, /const isRouladeTick = !!\(state\.activeSkill && state\.activeSkill\.name === "roulade"\);/);
+});
+
+test("regression guard: Code Lab actuator limits, push impulse helper, and Model API v3 mouth constants are declared", () => {
+  assert.match(simSource, /const ACTUATOR_MIN_RAD\s*=\s*-Math\.PI\s*;/);
+  assert.match(simSource, /const ACTUATOR_MAX_RAD\s*=\s*Math\.PI\s*;/);
+  assert.match(simSource, /function injectPushImpulse\(/);
+  assert.equal(/\bMOUTH_CLOSED_RAD\b/.test(simSource), false);
+  assert.equal(/\bMOUTH_OPEN_RAD\b/.test(simSource), false);
 });
