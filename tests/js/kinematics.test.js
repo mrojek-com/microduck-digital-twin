@@ -66,11 +66,13 @@ test("61-D observation layout excludes mouth index 9", () => {
   assert.match(simSource, /if\s*\(i\s*===\s*MOUTH_INDEX\)\s*continue\s*;/);
 });
 
-test("index.html wires viewport, onnxruntime-web, and simulator.js cleanly", () => {
+test("index.html wires viewport, onnxruntime-web, WS bridge, 6V PWM, and simulator.js cleanly", () => {
   assert.match(indexSource, /simulator\.js/);
   assert.match(indexSource, /microduck_cad_bundle\.js/);
-  assert.match(indexSource, /onnxruntime-web/);
+  assert.match(indexSource, /ort\.wasm\.min\.js/);
   assert.match(indexSource, /id="btn-toggle-onnx"/);
+  assert.match(indexSource, /id="btn-toggle-ws-bridge"/);
+  assert.match(indexSource, /id="btn-toggle-6v-pwm"/);
   assert.match(indexSource, /id="hud-gamepad-status"/);
 });
 
@@ -80,11 +82,13 @@ test("security guard: Code Lab shadows DOM/network globals and enforces watchdog
   assert.match(simSource, /Sandbox blocked unbounded loop/);
 });
 
-test("ONNX inference & HTML5 Gamepad API hooks exist in simulator.js", () => {
-  assert.match(simSource, /function loadOnnxPolicySlot/);
-  assert.match(simSource, /function stepOnnxInference/);
+test("ONNX WASM local config, pickup_detector, WS mirror, ~6V PWM, and Gamepad hooks exist", () => {
+  assert.match(simSource, /window\.ort\.env\.wasm\.numThreads\s*=\s*1/);
+  assert.match(simSource, /window\.ort\.env\.wasm\.wasmPaths/);
+  assert.match(simSource, /pickup_detector\.onnx/);
+  assert.match(simSource, /function toggleWsBridge/);
   assert.match(simSource, /function pollHardwareGamepad/);
-  assert.match(simSource, /function applyPadCurve/);
+  assert.match(simSource, /model:\s*"inkling-2-mini:latest"/);
 });
 
 test("upstream v0.24.2 guards: Model API v3 (65,15) detection & mode switch disables active games", () => {

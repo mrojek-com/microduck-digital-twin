@@ -163,7 +163,21 @@
       lastAction14: new Float32Array(14),
       inFlight: false,
       lastLatencyMs: 0,
+      wasmConfigured: false,
+      pickupSession: null,
+      pickupBuf: new Float32Array(50 * 63),
+      pickupProb: null,
+      pickupInFlight: false,
       error: null,
+    },
+
+    wsBridge: {
+      connected: false,
+      socket: null,
+      url: "ws://127.0.0.1:8781",
+      framesReceived: 0,
+      lastJoints: null,
+      readOnlyMirror: true,
     },
 
     gamepad: {
@@ -213,6 +227,8 @@
       tempsC: new Array(15).fill(31.0),
       currentsMa: new Array(15).fill(80.0),
       pwmCounts: new Array(15).fill(0),
+      pwm6vLimit: false,
+      goalPwmLimit: 885,
       staleImuRun: 0,
       staleImuTotal: 0,
       remoteIoProto: 1,
@@ -1889,10 +1905,34 @@
     state.onnx.loading = true;
     updateOnnxHudChip();
     try {
+      // Configure single-threaded WASM (works without COOP/COEP SharedArrayBuffer)
+      // and auto-detect local offline `assets/ort/` before falling back to jsDelivr CDN
+      if (!state.onnx.wasmConfigured && window.ort.env && window.ort.env.wasm) {
+        window.ort.env.wasm.numThreads = 1;
+        window.ort.env.wasm.proxy = false;
+        let hasLocalWasm = false;
+        try {
+          const probe = await fetch("assets/ort/ort-wasm-simd-threaded.wasm", { method: "HEAD" });
+          hasLocalWasm = probe.ok;
+        } catch {}
+        window.ort.env.wasm.wasmPaths = hasLocalWasm
+          ? new URL("assets/ort/", window.location.href).href
+          : "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/";
+        state.onnx.wasmConfigured = true;
+      }
       const session = await window.ort.InferenceSession.create(spec.url, {
         executionProviders: ["wasm"],
         graphOptimizationLevel: "all",
       });
+      // Also opportunistically load `pickup_detector.onnx` (`features[1,50,63] -> p_held[1]`)
+      if (!state.onnx.pickupSession) {
+        window.ort.InferenceSession.create("assets/policies/pickup_detector.onnx", {
+          executionProviders: ["wasm"],
+        }).then((ps) => {
+          state.onnx.pickupSession = ps;
+          pushLog("onnx", "Loaded pickup_detector.onnx ([1,50,63] -> p_held).");
+        }).catch(() => {});
+      }
       // Upstream Model API v3 (`duck-control/src/obs.rs`, commit 2f83597):
       // Detect (61, 14) legacy vs (65, 15) mouth-driven policy family from tensor shapes
       const inMeta0 = session.inputMetadata?.[0];
@@ -2008,6 +2048,84 @@
     }).finally(() => {
       state.onnx.inFlight = false;
     });
+
+    // Update rolling 50x63 feature buffer & run `pickup_detector.onnx` asynchronously
+    const buf = state.onnx.pickupBuf;
+    buf.copyWithin(0, 63);
+    const baseOff = 49 * 63;
+    for (let i = 0; i < 61; i++) buf[baseOff + i] = obs61[i];
+    buf[baseOff + 61] = state.isPickedUp ? 1.0 : 0.0;
+    buf[baseOff + 62] = state.isFallen ? 1.0 : 0.0;
+    if (state.onnx.pickupSession && !state.onnx.pickupInFlight) {
+      state.onnx.pickupInFlight = true;
+      const pSess = state.onnx.pickupSession;
+      const featTensor = new window.ort.Tensor("float32", Float32Array.from(buf), [1, 50, 63]);
+      pSess.run({ [pSess.inputNames[0]]: featTensor }).then((res) => {
+        const d = res[pSess.outputNames[0]]?.data;
+        if (d && d.length > 0 && Number.isFinite(d[0])) {
+          state.onnx.pickupProb = Math.max(0, Math.min(1, d[0]));
+        }
+      }).catch(() => {}).finally(() => {
+        state.onnx.pickupInFlight = false;
+      });
+    }
+  }
+
+  function updateWsHudChip() {
+    const btn = document.getElementById("btn-toggle-ws-bridge");
+    if (!btn) return;
+    if (state.wsBridge.connected) {
+      btn.classList.add("active");
+      btn.textContent = `Live WS: Mirror RO (#${state.wsBridge.framesReceived})`;
+    } else {
+      btn.classList.remove("active");
+      btn.textContent = "Live WS: Off";
+    }
+  }
+
+  function toggleWsBridge() {
+    if (state.wsBridge.socket) {
+      try { state.wsBridge.socket.close(); } catch {}
+      state.wsBridge.socket = null;
+      state.wsBridge.connected = false;
+      state.wsBridge.lastJoints = null;
+      updateWsHudChip();
+      pushLog("ws", "Disconnected from RemoteIo WebSocket telemetry bridge.");
+      return;
+    }
+    try {
+      const ws = new WebSocket(state.wsBridge.url);
+      state.wsBridge.socket = ws;
+      ws.onopen = () => {
+        state.wsBridge.connected = true;
+        state.wsBridge.framesReceived = 0;
+        updateWsHudChip();
+        pushLog("ws", `Connected read-only mirror to ${state.wsBridge.url} (robotd --sim / physical telemetry).`);
+      };
+      ws.onmessage = (ev) => {
+        try {
+          const frame = JSON.parse(ev.data);
+          if (Array.isArray(frame.positions) && frame.positions.length === 15) {
+            state.wsBridge.lastJoints = frame.positions.map((v, idx) => (Number.isFinite(v) ? v : state.joints[idx]));
+            state.wsBridge.framesReceived += 1;
+            if (typeof frame.volts === "number" && Number.isFinite(frame.volts)) state.bus.volts = frame.volts;
+            if (Array.isArray(frame.currents_ma) && frame.currents_ma.length === 15) state.bus.currentsMa = frame.currents_ma;
+            if (Array.isArray(frame.temps_c) && frame.temps_c.length === 15) state.bus.tempsC = frame.temps_c;
+          }
+        } catch {}
+      };
+      ws.onerror = () => {
+        pushLog("ws", `WebSocket bridge not reachable at ${state.wsBridge.url} (start: python3 src/remote_io_bridge.py --ws-port 8781).`);
+      };
+      ws.onclose = () => {
+        state.wsBridge.connected = false;
+        state.wsBridge.socket = null;
+        state.wsBridge.lastJoints = null;
+        updateWsHudChip();
+      };
+    } catch (err) {
+      pushLog("ws", `WebSocket error: ${err.message}`);
+    }
   }
 
   function applyPadCurve(raw, deadzone = 0.12) {
@@ -2351,6 +2469,14 @@
       }
     }
 
+    // Live read-only WebSocket telemetry mirror (`robotd --sim` / physical MicroDuck)
+    if (state.wsBridge.connected && state.wsBridge.lastJoints) {
+      for (let i = 0; i < 15; i++) {
+        state.velocities[i] = (state.wsBridge.lastJoints[i] - state.joints[i]) / dt;
+        state.joints[i] = state.wsBridge.lastJoints[i];
+      }
+    }
+
     // Populate exact 61-D observation vector
     const gravZ = state.isFallen ? -0.35 : -1.0;
     const gravX = state.isFallen ? 0.85 : 0.0;
@@ -2455,6 +2581,11 @@
     state.odom.v15Z = state.pose.z + (state.odom.driftV15Mm / 1000) * Math.sin(driftRad);
 
     // 2. Pillar 3: XL330 Register Block 124..136 (`0.229 rpm/count`) & Slow Sensors 144..146 (`0.1V`, `1C`)
+    //    + Upstream v0.24.2 battery-compensated ~6 V Goal PWM (`885 * 6.0 / V_bat`, commit e45f417)
+    const goalPwmCap = state.bus.pwm6vLimit
+      ? Math.max(1, Math.min(885, Math.round(885 * (6.0 / Math.max(6.0, state.bus.volts)))))
+      : 885;
+    state.bus.goalPwmLimit = goalPwmCap;
     const RAD_PER_SEC_PER_COUNT = 0.229 * (2 * Math.PI / 60);
     const RAD_PER_COUNT = (2 * Math.PI) / 4096;
     let totalCurrentA = 0;
@@ -2463,7 +2594,7 @@
         state.velocities[i] = Math.round(state.velocities[i] / RAD_PER_SEC_PER_COUNT) * RAD_PER_SEC_PER_COUNT;
         state.joints[i] = Math.round(state.joints[i] / RAD_PER_COUNT) * RAD_PER_COUNT;
       }
-      const pwm = Math.max(-885, Math.min(885, Math.round(state.velocities[i] * 85)));
+      const pwm = Math.max(-goalPwmCap, Math.min(goalPwmCap, Math.round(state.velocities[i] * 85)));
       state.bus.pwmCounts[i] = pwm;
       const curMa = Math.min(1400, 65 + Math.abs(pwm) * 0.95 + (state.isSeated ? 20 : 85));
       state.bus.currentsMa[i] = curMa;
@@ -2620,6 +2751,20 @@
 
     mTrips.textContent = `${state.fallTrips} trips · ${state.fallCount} falls`;
     pillMode.textContent = `MODE: ${state.locomotionMode.toUpperCase()}`;
+    if (state.onnx.enabled) updateOnnxHudChip();
+    if (state.wsBridge.connected) updateWsHudChip();
+    const btn6v = document.getElementById("btn-toggle-6v-pwm");
+    if (btn6v) {
+      btn6v.textContent = state.bus.pwm6vLimit
+        ? `⚡ ~6 V Goal PWM Cap: ON (${state.bus.goalPwmLimit} @ ${state.bus.volts.toFixed(1)}V)`
+        : `⚡ ~6 V Goal PWM Cap: OFF (885 @ ${state.bus.volts.toFixed(1)}V)`;
+    }
+    const pHeldEl = document.getElementById("readout-pickup-onnx");
+    if (pHeldEl) {
+      pHeldEl.textContent = state.onnx.pickupProb !== null
+        ? `p_held: ${(state.onnx.pickupProb * 100).toFixed(0)}%`
+        : "p_held: --";
+    }
 
     for (let i = 0; i < 15; i++) {
       const deg = (state.joints[i] * 180) / Math.PI;
@@ -2922,6 +3067,20 @@
         updateOnnxHudChip();
         pushLog("onnx", "Switched back to Analytical CPG fallback.");
       }
+    });
+  }
+
+  const btnToggleWs = document.getElementById("btn-toggle-ws-bridge");
+  if (btnToggleWs) {
+    btnToggleWs.addEventListener("click", () => toggleWsBridge());
+  }
+
+  const btnToggle6vPwm = document.getElementById("btn-toggle-6v-pwm");
+  if (btnToggle6vPwm) {
+    btnToggle6vPwm.addEventListener("click", () => {
+      state.bus.pwm6vLimit = !state.bus.pwm6vLimit;
+      btnToggle6vPwm.classList.toggle("btn-cyan", state.bus.pwm6vLimit);
+      pushLog("bus", `v0.24.2 ~6 V Goal PWM Compensation -> ${state.bus.pwm6vLimit ? "ENABLED" : "OFF (885 full)"}`);
     });
   }
 
@@ -3452,7 +3611,7 @@ function onStep(t, dt, duck) {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            model: "qwen3:30b-a3b",
+            model: "inkling-2-mini:latest",
             prompt: `${sysPrompt}\nUser Request: ${promptText}\nCode:`,
             stream: false,
             keep_alive: 0,
@@ -3629,6 +3788,20 @@ function onStep(t, dt, duck) {
       title: "HTML5 Gamepad API (padd Curves)",
       text: "Connect any Xbox, PlayStation, or 8BitDo controller. Applies official padd cubic stick curves, asymmetric roller speeds (+0.60 / -0.50 m/s), and A/B/X/Y/LB/RB triggers.",
       facts: ["0.12 Deadzone", "Cubic Curve", "Roller Preset", "A/B/X/Y Skills"]
+    },
+    "subsys-wsbridge": {
+      badge: "LIVE TELEMETRY",
+      tone: "cyan",
+      title: "Read-Only WebSocket Telemetry Mirror (ws://127.0.0.1:8781)",
+      text: "Streams live 50 Hz RemoteIo frames (15 joint angles, IMU, voltage, temps) from upstream Rust robotd --sim or a physical MicroDuck directly into the 3D viewport. Strictly read-only by default so browser scripts can never command physical servos.",
+      facts: ["RFC 6455 WS", "50 Hz Mirror", "Read-Only Safe", "PROTOCOL = 1"]
+    },
+    "subsys-pwm6v": {
+      badge: "XL330 v0.24.2",
+      tone: "cyan",
+      title: "Battery-Compensated ~6 V Goal PWM Cap (e45f417)",
+      text: "Upstream robotd feature: dynamically scales XL330 Goal PWM = 885 * 6.0 / V_bat (648 at 8.2 V -> 856 at 6.2 V) so servos deliver consistent ~6 V torque across the entire 2S Li-Ion discharge curve.",
+      facts: ["Register 100 RAM", "~6.0 V Constant", "648 @ 8.2V", "856 @ 6.2V"]
     },
     "subsys-roller": {
       badge: "SKATE MODE",
@@ -4034,6 +4207,15 @@ function onStep(t, dt, duck) {
     }
     if (qp.has("vx")) state.cmd.vx = Number(qp.get("vx")) || 0;
     if (qp.has("mouth")) state.cmd.mouthOpen = Number(qp.get("mouth")) || 0;
+    if (qp.get("pwm6v") === "1") {
+      state.bus.pwm6vLimit = true;
+      const b6 = document.getElementById("btn-toggle-6v-pwm");
+      if (b6) b6.classList.add("btn-cyan");
+    }
+    if (qp.get("onnx") === "1") {
+      state.onnx.enabled = true;
+      setTimeout(() => loadOnnxPolicySlot(state.locomotionMode === "roller" ? "roller" : "walk"), 150);
+    }
     if (qp.has("skill")) {
       duckApi.doSkill(qp.get("skill"));
       if (qp.has("skill_phase") && state.activeSkill) {

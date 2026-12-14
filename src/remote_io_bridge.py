@@ -31,11 +31,15 @@ Wire Protocol Contract (`duck-control/src/sim.rs`):
 
 from __future__ import annotations
 
+import argparse
+import base64
+import hashlib
 import json
 import math
 import socket
+import struct
 import threading
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from models import CONTROL_DT, DEFAULT_POSITION, GAIN_RUNNING, NUM_JOINTS
 from prehardware_subsystems import Xl330BusSimulator
@@ -69,9 +73,11 @@ class RemoteIoSessionHandler:
         self,
         sim: Optional[MicroDuckSimulator] = None,
         bus: Optional[Xl330BusSimulator] = None,
+        on_telemetry: Optional[Callable[[Dict[str, object]], None]] = None,
     ) -> None:
         self.sim = sim or MicroDuckSimulator()
         self.bus = bus or Xl330BusSimulator()
+        self.on_telemetry = on_telemetry
         self.handshaken: bool = False
         self.torque_enabled: bool = True
         self.kp_gain: int = GAIN_RUNNING
@@ -156,6 +162,17 @@ class RemoteIoSessionHandler:
                     kp_gain=self.kp_gain,
                 )
                 st.currents_ma = list(self.bus.currents_ma)
+                if self.on_telemetry is not None:
+                    self.on_telemetry(
+                        {
+                            "positions": [round(float(x), 6) for x in st.joints],
+                            "velocities": [round(float(x), 6) for x in st.velocities],
+                            "currents_ma": [round(float(x), 2) for x in self.bus.currents_ma],
+                            "volts": float(self.bus.bus_volts),
+                            "goal_pwm_limit": int(self.bus.goal_pwm_limit),
+                            "temps_c": [float(round(t, 1)) for t in self.bus.temps_c],
+                        }
+                    )
             return json.dumps({})
 
         if op == "gain":
@@ -196,9 +213,11 @@ class RemoteIoTcpServer:
         port: int = 0,
         sim: Optional[MicroDuckSimulator] = None,
         bus: Optional[Xl330BusSimulator] = None,
+        on_telemetry: Optional[Callable[[Dict[str, object]], None]] = None,
     ) -> None:
         self.sim = sim or MicroDuckSimulator()
         self.bus = bus or Xl330BusSimulator()
+        self.on_telemetry = on_telemetry
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._sock.bind((host, port))
@@ -240,7 +259,9 @@ class RemoteIoTcpServer:
             try:
                 conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 conn.settimeout(1.0)
-                session = RemoteIoSessionHandler(sim=self.sim, bus=self.bus)
+                session = RemoteIoSessionHandler(
+                    sim=self.sim, bus=self.bus, on_telemetry=self.on_telemetry
+                )
                 reader = conn.makefile("r", encoding="utf-8", newline="\n")
                 for line in reader:
                     if self._stop_event.is_set():
@@ -252,3 +273,150 @@ class RemoteIoTcpServer:
                         break
             except Exception:
                 pass
+
+
+_WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def _encode_ws_text_frame(text: str) -> bytes:
+    """Encodes a UTF-8 string as an unmasked server-to-client RFC 6455 text frame."""
+    payload = text.encode("utf-8")
+    n = len(payload)
+    if n < 126:
+        header = bytes([0x81, n])
+    elif n < 65536:
+        header = struct.pack("!BBH", 0x81, 126, n)
+    else:
+        header = struct.pack("!BBQ", 0x81, 127, n)
+    return header + payload
+
+
+class RemoteIoWsRelay:
+    """
+    Zero-dependency RFC 6455 read-only WebSocket telemetry broadcaster.
+    Streams 50 Hz `RemoteIo` snapshots to `web/simulator.js` (`Live WS: Mirror RO`)
+    so upstream Rust `robotd --sim` (or a physical duck) can drive the 3D viewport
+    without allowing browser scripts to command physical servos.
+    """
+
+    def __init__(self, host: str = "127.0.0.1", port: int = 0) -> None:
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind((host, port))
+        self._sock.listen(8)
+        self.address: Tuple[str, int] = self._sock.getsockname()
+        self._clients: List[socket.socket] = []
+        self._clients_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        try:
+            self._sock.close()
+        except Exception:
+            pass
+        with self._clients_lock:
+            for c in self._clients:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+            self._clients.clear()
+        if self._thread is not None:
+            self._thread.join(timeout=1.5)
+
+    def broadcast(self, frame_dict: Dict[str, object]) -> int:
+        """Broadcasts a read-only telemetry JSON object to all connected WebSocket clients."""
+        wire = _encode_ws_text_frame(json.dumps(frame_dict))
+        dead: List[socket.socket] = []
+        sent = 0
+        with self._clients_lock:
+            for client in self._clients:
+                try:
+                    client.sendall(wire)
+                    sent += 1
+                except Exception:
+                    dead.append(client)
+            for d in dead:
+                if d in self._clients:
+                    self._clients.remove(d)
+                try:
+                    d.close()
+                except Exception:
+                    pass
+        return sent
+
+    def _accept_loop(self) -> None:
+        self._sock.settimeout(0.2)
+        while not self._stop_event.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if self._perform_handshake(conn):
+                with self._clients_lock:
+                    self._clients.append(conn)
+            else:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _perform_handshake(conn: socket.socket) -> bool:
+        try:
+            conn.settimeout(2.0)
+            req = conn.recv(4096).decode("utf-8", errors="ignore")
+            key = None
+            for line in req.split("\r\n"):
+                if line.lower().startswith("sec-websocket-key:"):
+                    key = line.split(":", 1)[1].strip()
+                    break
+            if not key:
+                return False
+            accept = base64.b64encode(
+                hashlib.sha1((key + _WS_MAGIC_GUID).encode("ascii")).digest()
+            ).decode("ascii")
+            resp = (
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+            )
+            conn.sendall(resp.encode("ascii"))
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            return True
+        except Exception:
+            return False
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="MicroDuck RemoteIo TCP + Read-Only WebSocket Mirror Bridge")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--tcp-port", type=int, default=7801, help="Upstream robotd --sim TCP JSON port")
+    parser.add_argument("--ws-port", type=int, default=8781, help="Read-only WebSocket telemetry port for browser 3D viewport")
+    args = parser.parse_args()
+
+    ws_relay = RemoteIoWsRelay(host=args.host, port=args.ws_port)
+    tcp_server = RemoteIoTcpServer(host=args.host, port=args.tcp_port, on_telemetry=ws_relay.broadcast)
+    ws_relay.start()
+    tcp_server.start()
+    print(f"[MicroDuck Bridge] RemoteIo TCP on {tcp_server.addr_str} -> Read-Only WS Mirror on ws://{ws_relay.address[0]}:{ws_relay.address[1]}")
+    try:
+        threading.Event().wait()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        tcp_server.stop()
+        ws_relay.stop()
+
+
+if __name__ == "__main__":
+    main()

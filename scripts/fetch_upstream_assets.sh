@@ -64,6 +64,15 @@ do
   fi
 done
 
+echo "[3b/5] Fetching local offline onnxruntime-web WASM runtime -> web/assets/ort/ ..."
+mkdir -p "${PROJECT_ROOT}/web/assets/ort"
+ORT_CDN_BASE="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist"
+for ort_file in ort.wasm.min.js ort-wasm-simd-threaded.mjs ort-wasm-simd-threaded.wasm; do
+  if [ ! -f "${PROJECT_ROOT}/web/assets/ort/${ort_file}" ]; then
+    curl -fsSL "${ORT_CDN_BASE}/${ort_file}" -o "${PROJECT_ROOT}/web/assets/ort/${ort_file}"
+  fi
+done
+
 echo "[4/5] Extracting articulated CAD rig, MJCF kinematics, emotions & ONNX policies..."
 python3 "${PROJECT_ROOT}/src/extract_ground_truth.py"
 
