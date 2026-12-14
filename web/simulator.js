@@ -1893,7 +1893,19 @@
         executionProviders: ["wasm"],
         graphOptimizationLevel: "all",
       });
-      state.onnx.sessions[slot] = { session, spec };
+      // Upstream Model API v3 (`duck-control/src/obs.rs`, commit 2f83597):
+      // Detect (61, 14) legacy vs (65, 15) mouth-driven policy family from tensor shapes
+      const inMeta0 = session.inputMetadata?.[0];
+      const outMeta0 = session.outputMetadata?.[0];
+      const obsDim = (inMeta0 && Array.isArray(inMeta0.shape) && typeof inMeta0.shape[1] === "number" && inMeta0.shape[1] > 0)
+        ? inMeta0.shape[1] : 61;
+      const actDim = (outMeta0 && Array.isArray(outMeta0.shape) && typeof outMeta0.shape[1] === "number" && outMeta0.shape[1] > 0)
+        ? outMeta0.shape[1] : 14;
+      if (!((obsDim === 61 && actDim === 14) || (obsDim === 65 && actDim === 15))) {
+        throw new Error(`Unsupported ONNX policy shape (${obsDim}, ${actDim}); expected (61, 14) or (65, 15).`);
+      }
+      const family = obsDim === 65 ? "mouth" : "legacy";
+      state.onnx.sessions[slot] = { session, spec, obsDim, actDim, family };
       // Initialize LSTM hidden/cell states if exported with recurrent inputs
       if (session.inputNames.includes("h_in") && session.inputNames.includes("c_in")) {
         const metaH = session.inputMetadata?.find?.((m) => m.name === "h_in");
@@ -1931,10 +1943,26 @@
     }
     state.onnx.activeSlot = slot;
     const entry = state.onnx.sessions[slot];
-    const { session, spec } = entry;
+    const { session, spec, obsDim = 61, actDim = 14, family = "legacy" } = entry;
     state.onnx.inFlight = true;
     const t0 = performance.now();
-    const obsTensor = new window.ort.Tensor("float32", Float32Array.from(obs61), [1, 61]);
+    let inputVec;
+    if (family === "mouth") {
+      // Exact 65-D Model API v3 layout (all 15 joints + mouth_cmd at index 64)
+      inputVec = new Float32Array(65);
+      inputVec[0] = obs61[0]; inputVec[1] = obs61[1]; inputVec[2] = obs61[2];
+      inputVec[3] = obs61[3]; inputVec[4] = obs61[4]; inputVec[5] = obs61[5];
+      for (let i = 0; i < 15; i++) {
+        inputVec[6 + i] = state.joints[i] - DEFAULT_POSITION[i];
+        inputVec[21 + i] = state.velocities[i];
+        inputVec[36 + i] = i === MOUTH_INDEX ? mouthTarget(state.cmd.mouthOpen) : (state.prevAction14[i > MOUTH_INDEX ? i - 1 : i] || 0);
+      }
+      for (let c = 0; c < 13; c++) inputVec[51 + c] = obs61[48 + c];
+      inputVec[64] = mouthTarget(state.cmd.mouthOpen);
+    } else {
+      inputVec = Float32Array.from(obs61);
+    }
+    const obsTensor = new window.ort.Tensor("float32", inputVec, [1, obsDim]);
     const feeds = { [session.inputNames[0]]: obsTensor };
     const lstm = state.onnx.lstmState[slot];
     if (lstm && session.inputNames.includes("h_in") && session.inputNames.includes("c_in")) {
@@ -1944,18 +1972,29 @@
     session.run(feeds).then((results) => {
       const outName = session.outputNames[0];
       const outData = results[outName]?.data;
-      if (outData && outData.length >= 14) {
+      if (outData && outData.length >= actDim) {
         let allFinite = true;
-        for (let i = 0; i < 14; i++) {
+        for (let i = 0; i < actDim; i++) {
           if (!Number.isFinite(outData[i])) {
             allFinite = false;
             break;
           }
         }
         if (allFinite) {
-          for (let i = 0; i < 14; i++) {
-            const scaled = Math.max(-1.6, Math.min(1.6, outData[i] * spec.actionScale));
-            state.onnx.lastAction14[i] = scaled;
+          if (family === "mouth") {
+            let dst = 0;
+            for (let i = 0; i < 15; i++) {
+              const scaled = Math.max(-1.6, Math.min(1.6, outData[i] * spec.actionScale));
+              if (i === MOUTH_INDEX) {
+                state.cmd.mouthOpen = Math.max(0, Math.min(1, (scaled - MOUTH_CLOSED_RAD) / (MOUTH_OPEN_RAD - MOUTH_CLOSED_RAD)));
+              } else {
+                state.onnx.lastAction14[dst++] = scaled;
+              }
+            }
+          } else {
+            for (let i = 0; i < 14; i++) {
+              state.onnx.lastAction14[i] = Math.max(-1.6, Math.min(1.6, outData[i] * spec.actionScale));
+            }
           }
         }
       }
@@ -2656,6 +2695,15 @@
 
   function triggerSkill(name) {
     if (name === "walk" || name === "roller") {
+      // Upstream v0.24.2 safety (PR #679, commit 9c09bbf): a mode switch turns off active games first
+      if (state.brainMode !== "manual") {
+        state.brainMode = "manual";
+        ["btn-mode-autod", "btn-mode-laser", "btn-mode-soccer"].forEach((id) => {
+          const el = document.getElementById(id);
+          if (el) el.classList.remove("active");
+        });
+        pushLog("robotd", "Mode switch turned off active autonomous game first (PR #679 safety).");
+      }
       state.locomotionMode = name;
       state.isSeated = false;
       state.isResting = false;

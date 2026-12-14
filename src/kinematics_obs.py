@@ -15,12 +15,16 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 from models import (
     ACTION_LEN,
+    ACTION_LEN_MOUTH,
     DEFAULT_POSITION,
     MOUTH_INDEX,
     NUM_JOINTS,
     OBS_LEN,
+    OBS_LEN_MOUTH,
     PAUSE_POSE_OFFSETS,
     PICKUP_FEAT_LEN,
+    POLICY_SHAPES,
+    mouth_command,
 )
 
 PAUSE_RAMP_S: float = 0.300
@@ -109,6 +113,65 @@ def build_observation(
     obs[58] = float(command.body.roll)
     obs[59] = float(command.body.pitch)
     obs[60] = 0.0
+    return obs
+
+
+def classify_policy_family(obs_len: int, action_len: int) -> str:
+    """
+    Upstream Model API v3 policy family detection (`duck-control/src/obs.rs::Family`, commit 2f83597):
+    - (61, 14) -> 'legacy' (mouth driven by runtime)
+    - (65, 15) -> 'mouth'  (mouth driven by policy at action index 9)
+    Any mixed/unsupported shape such as (65, 14) or (61, 15) raises ValueError.
+    """
+    shape = (int(obs_len), int(action_len))
+    if shape == (OBS_LEN, ACTION_LEN):
+        return "legacy"
+    if shape == (OBS_LEN_MOUTH, ACTION_LEN_MOUTH):
+        return "mouth"
+    raise ValueError(
+        f"Unsupported policy shape ({obs_len}, {action_len}); expected one of {POLICY_SHAPES}"
+    )
+
+
+def build_observation_mouth(
+    gyro: Sequence[float],
+    gravity: Sequence[float],
+    positions15: Sequence[float],
+    velocities15: Sequence[float],
+    previous_action15: Sequence[float],
+    command: Command,
+    mouth_cmd_rad: Optional[float] = None,
+) -> List[float]:
+    """
+    Build the exact 65-D Model API v3 observation vector (`duck-control/src/obs.rs`, commit 2f83597):
+      0..3   gyro (rad/s)
+      3..6   projected gravity
+      6..21  all 15 joint positions - DEFAULT_POSITION (mouth at 15)
+      21..36 all 15 joint velocities (mouth at 30)
+      36..51 all 15 previous actions (mouth at 45)
+      51..64 13-D command block (twist[3], head[4], 0, 0, body[z, roll, pitch], 0)
+      64     mouth command (rad from home, clamped to [-5 deg, +30 deg])
+    """
+    if len(gyro) != 3 or len(gravity) != 3:
+        raise ValueError("gyro and gravity must be 3-vectors")
+    if len(positions15) != NUM_JOINTS or len(velocities15) != NUM_JOINTS or len(previous_action15) != ACTION_LEN_MOUTH:
+        raise ValueError(f"Expected {NUM_JOINTS} joint positions/velocities and {ACTION_LEN_MOUTH} actions")
+
+    obs = [0.0] * OBS_LEN_MOUTH
+    obs[0:3] = [float(x) for x in gyro]
+    obs[3:6] = [float(x) for x in gravity]
+    obs[6:21] = [float(positions15[i]) - DEFAULT_POSITION[i] for i in range(NUM_JOINTS)]
+    obs[21:36] = [float(velocities15[i]) for i in range(NUM_JOINTS)]
+    obs[36:51] = [float(previous_action15[i]) for i in range(ACTION_LEN_MOUTH)]
+    obs[51:54] = [float(x) for x in command.twist]
+    obs[54:58] = [float(x) for x in command.head]
+    obs[58] = 0.0
+    obs[59] = 0.0
+    obs[60] = float(command.body.z)
+    obs[61] = float(command.body.roll)
+    obs[62] = float(command.body.pitch)
+    obs[63] = 0.0
+    obs[64] = mouth_command(mouth_cmd_rad)
     return obs
 
 

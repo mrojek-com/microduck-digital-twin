@@ -41,7 +41,7 @@ import struct
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from kinematics_obs import ForwardKinematics, _mat3_mul, _mat3_vec, _quat_to_rot3
-from models import DEFAULT_POSITION, MOUTH_INDEX, NUM_JOINTS
+from models import DEFAULT_POSITION, MOUTH_INDEX, NUM_JOINTS, goal_pwm_for
 
 # =============================================================================
 # Pillar 1: Sole Contact Anchor Odometry (`odometry/src/lib.rs` & `anchors.rs`)
@@ -346,6 +346,8 @@ class Xl330BusSimulator:
         self.quantized_velocities: List[float] = [0.0] * NUM_JOINTS
         self.thermal_overload_joints: List[int] = []
         self.stale_imu = StaleImuTracker()
+        self.battery_voltage_based_pwm_limit: bool = False
+        self.goal_pwm_limit: int = PWM_MAX_COUNTS
 
     def step_bus(
         self,
@@ -357,6 +359,11 @@ class Xl330BusSimulator:
     ) -> Dict[str, object]:
         total_current_a = 0.0
         self.thermal_overload_joints = []
+
+        self.goal_pwm_limit = (
+            goal_pwm_for(self.bus_volts) if self.battery_voltage_based_pwm_limit else PWM_MAX_COUNTS
+        )
+        pwm_cap = self.goal_pwm_limit
 
         for i in range(NUM_JOINTS):
             q_pos = quantize_xl330_position_rad(actual_positions15[i])
@@ -371,7 +378,7 @@ class Xl330BusSimulator:
             if self.temps_c[i] >= 70.0:
                 raw_pwm *= 0.25
                 self.thermal_overload_joints.append(i)
-            pwm_c = int(max(-PWM_MAX_COUNTS, min(PWM_MAX_COUNTS, round(raw_pwm))))
+            pwm_c = int(max(-pwm_cap, min(pwm_cap, round(raw_pwm))))
             self.pwm_counts[i] = pwm_c
 
             # Current draw in mA (stall torque + dynamic load)
@@ -399,6 +406,7 @@ class Xl330BusSimulator:
             "pwm_counts": list(self.pwm_counts),
             "currents_ma": list(self.currents_ma),
             "bus_volts": self.bus_volts,
+            "goal_pwm_limit": self.goal_pwm_limit,
             "temps_c": [ float(round(t)) for t in self.temps_c ],
             "max_vel_rad_s": round(max_vel_rad_s, 3),
             "thermal_overload_joints": list(self.thermal_overload_joints),

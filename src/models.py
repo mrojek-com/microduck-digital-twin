@@ -13,11 +13,19 @@ import math
 NUM_JOINTS: int = 15
 OBS_LEN: int = 61
 ACTION_LEN: int = 14
+OBS_LEN_MOUTH: int = 65
+ACTION_LEN_MOUTH: int = 15
+POLICY_SHAPES: Tuple[Tuple[int, int], ...] = (
+    (OBS_LEN, ACTION_LEN),
+    (OBS_LEN_MOUTH, ACTION_LEN_MOUTH),
+)
 PICKUP_FEAT_LEN: int = 63
 PICKUP_WINDOW: int = 50
 MOUTH_INDEX: int = 9
 CONTROL_HZ: int = 50
 CONTROL_DT: float = 1.0 / CONTROL_HZ
+GOAL_PWM_MAX: int = 885
+MOTOR_MAX_V: float = 6.0
 
 JOINT_NAMES: Tuple[str, ...] = (
     "left_hip_yaw",
@@ -83,6 +91,23 @@ def mouth_target(open_fraction: float) -> float:
         open_fraction = 0.0
     clamped = max(0.0, min(1.0, open_fraction))
     return MOUTH_CLOSED_RAD + clamped * (MOUTH_OPEN_RAD - MOUTH_CLOSED_RAD)
+
+
+def mouth_command(target_rad: Optional[float]) -> float:
+    """Model API v3 mouth command (rad from home): None -> 0.0 (home), else clamped to [-5 deg, +30 deg]."""
+    if target_rad is None or not math.isfinite(target_rad):
+        return 0.0
+    return max(MOUTH_CLOSED_RAD, min(MOUTH_OPEN_RAD, float(target_rad)))
+
+
+def goal_pwm_for(battery_volts: float) -> int:
+    """
+    Upstream v0.24.2 battery-compensated Goal PWM (`duck-control/src/model.rs::goal_pwm_for`, commit e45f417):
+    Scales XL330 Goal PWM (`885 * 6.0 / V_bat`) so motors see a steady ~6 V across 8.4 V -> 6.2 V discharge.
+    """
+    if not math.isfinite(battery_volts) or battery_volts <= MOTOR_MAX_V:
+        return GOAL_PWM_MAX
+    return max(1, min(GOAL_PWM_MAX, int(round(GOAL_PWM_MAX * (MOTOR_MAX_V / battery_volts)))))
 
 
 @dataclass(frozen=True)

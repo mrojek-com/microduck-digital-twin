@@ -86,3 +86,9 @@ test("ONNX inference & HTML5 Gamepad API hooks exist in simulator.js", () => {
   assert.match(simSource, /function pollHardwareGamepad/);
   assert.match(simSource, /function applyPadCurve/);
 });
+
+test("upstream v0.24.2 guards: Model API v3 (65,15) detection & mode switch disables active games", () => {
+  assert.match(simSource, /obsDim === 65 && actDim === 15/);
+  assert.match(simSource, /Unsupported ONNX policy shape/);
+  assert.match(simSource, /Mode switch turned off active autonomous game first/);
+});
