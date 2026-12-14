@@ -3782,7 +3782,7 @@ function onStep(t, dt, duck) {
       text: "Toggles real-time WASM neural inference over the 61-D observation vector using official policies (velstand.onnx / BEST_roller.onnx), with LSTM state tracking, NaN guards, and instant Analytical CPG fallback.",
       facts: ["onnxruntime-web", "61-D → 14-D", "LSTM h/c State", "Zero-Glitch Fallback"]
     },
-    "subsys-gamepad": {
+    "subsys-hwpad": {
       badge: "HARDWARE PAD",
       tone: "green",
       title: "HTML5 Gamepad API (padd Curves)",
